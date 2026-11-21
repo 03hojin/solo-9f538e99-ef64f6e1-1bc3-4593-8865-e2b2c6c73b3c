@@ -65,15 +65,14 @@ def create(rehearsal: RehearsalIn, request: Request):
     summary="Inspect active paths and per-link used/reserved bandwidth",
 )
 def view(rehearsal_id: str, request: Request):
-    record, used, reserved = _engine(request).view(rehearsal_id)
-    pending = None
-    if record.pending is not None:
-        reservation = record.reservations[record.pending]
-        pending = PendingOut(
-            reservation_id=reservation.reservation_id,
-            tunnel_id=reservation.tunnel_id,
-            sequence=reservation.sequence,
-            reserved=reservation.charge,
+    record, used, reserved, pending = _engine(request).view(rehearsal_id)
+    pending_out = None
+    if pending is not None:
+        pending_out = PendingOut(
+            reservation_id=pending.reservation_id,
+            tunnel_id=pending.tunnel_id,
+            sequence=pending.sequence,
+            reserved=pending.charge,
         )
     return RehearsalViewOut(
         rehearsal_id=record.rehearsal_id,
@@ -107,7 +106,7 @@ def view(rehearsal_id: str, request: Request):
             )
             for link in record.links
         ],
-        pending=pending,
+        pending=pending_out,
     )
 
 

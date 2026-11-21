@@ -32,7 +32,7 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Circuit Migration Rehearsal",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Rehearse migrating tunnels onto new paths before touching production. "
             "Submit a directed topology, 2-10 tunnels and each tunnel's current and "
@@ -49,6 +49,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         errors = getattr(exc, "errors", None)
         if errors is not None:
             body["errors"] = errors
+        reason = getattr(exc, "reason", None)
+        if reason is not None:
+            body["reason"] = reason
         return JSONResponse(status_code=exc.status_code, content=body)
 
     app.include_router(router)

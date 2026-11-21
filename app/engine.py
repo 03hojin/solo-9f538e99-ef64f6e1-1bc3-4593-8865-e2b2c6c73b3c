@@ -1,12 +1,19 @@
 """Rehearsal engine.
 
 All state transitions live here.  They run under a process-wide lock *and* are
-committed with compare-and-set against the stored version, so concurrent
-requests (threads, or several uvicorn workers sharing the SQLite file) can never
-interleave two half-applied transitions.  A lost race is retried: every
-transition is a pure function of the freshly loaded document, and re-validation
+committed through the store's compare-and-set transaction, so concurrent
+requests (threads, or several service instances sharing the SQLite file) can
+never interleave two half-applied transitions.  A lost race is retried: every
+transition is a pure function of the freshly loaded state, and re-validation
 is part of it, so a retry re-evaluates the world instead of replaying a stale
 decision.
+
+Each transition commits the rehearsal document and at most one reservation
+record in a single store transaction, so the reservation outcome, the active
+paths and the (derived) bandwidth usage always take effect together -- and a
+failed write leaves the previous state untouched.  Reservation history lives
+in its own table and is only ever read by id: loading a rehearsal never
+parses historical reservations.
 
 Invariants
 ----------
@@ -21,7 +28,8 @@ Invariants
   the old path used.
 * Cancelling drops the pending reservation and nothing else, so the step can be
   retried.
-* Unknown or stale reservation ids never change state.
+* Unknown or stale reservation ids never change state, and are reported as
+  ``unknown`` / ``already_confirmed`` / ``already_cancelled``.
 """
 
 from __future__ import annotations
@@ -74,6 +82,14 @@ class Engine:
     def _read(self, rehearsal_id: str) -> RehearsalRecord:
         return self._load(rehearsal_id)[0]
 
+    def _reservation(
+        self, rehearsal_id: str, reservation_id: str
+    ) -> ReservationRecord | None:
+        document = self._store.get_reservation(rehearsal_id, reservation_id)
+        if document is None:
+            return None
+        return ReservationRecord.from_document(document)
+
     # ---------------------------------------------------------------- create
     def create_rehearsal(self, link_specs, tunnel_specs) -> RehearsalRecord:
         scenario = build_scenario(link_specs, tunnel_specs)
@@ -100,12 +116,6 @@ class Engine:
             for link_id in tunnel.active_path:
                 used[link_id] += tunnel.bandwidth
         return used
-
-    @staticmethod
-    def _pending_reservation(record: RehearsalRecord) -> ReservationRecord | None:
-        if record.pending is None:
-            return None
-        return record.reservations.get(record.pending)
 
     def _check_reservable(self, record: RehearsalRecord, tunnel: TunnelRecord) -> None:
         used = self._usage(record)
@@ -137,10 +147,14 @@ class Engine:
                     charge=tunnel.charge(),
                     created_at=_now(),
                 )
-                record.reservations[reservation.reservation_id] = reservation
                 record.pending = reservation.reservation_id
                 try:
-                    self._store.replace(rehearsal_id, version, record.to_document())
+                    self._store.replace(
+                        rehearsal_id,
+                        version,
+                        record.to_document(),
+                        reservation=reservation.to_document(),
+                    )
                 except StoreConflict:
                     continue
                 return reservation
@@ -175,7 +189,10 @@ class Engine:
 
                 tunnel = record.tunnel(reservation.tunnel_id)
                 if tunnel is None:  # pragma: no cover - validated at creation
-                    raise ReservationInvalid("reservation references an unknown tunnel")
+                    raise ReservationInvalid(
+                        "reservation references an unknown tunnel",
+                        reason=ReservationInvalid.REASON_UNKNOWN,
+                    )
                 self._check_reservable(record, tunnel)
 
                 updated = TunnelRecord(
@@ -190,7 +207,12 @@ class Engine:
                 reservation.resolved_at = _now()
                 record.pending = None
                 try:
-                    self._store.replace(rehearsal_id, version, record.to_document())
+                    self._store.replace(
+                        rehearsal_id,
+                        version,
+                        record.to_document(),
+                        reservation=reservation.to_document(),
+                    )
                 except StoreConflict:
                     continue
                 return reservation, updated
@@ -206,38 +228,60 @@ class Engine:
                 reservation.resolved_at = _now()
                 record.pending = None
                 try:
-                    self._store.replace(rehearsal_id, version, record.to_document())
+                    self._store.replace(
+                        rehearsal_id,
+                        version,
+                        record.to_document(),
+                        reservation=reservation.to_document(),
+                    )
                 except StoreConflict:
                     continue
                 return reservation
         raise StepConflict("the rehearsal is being modified concurrently; retry the request")
 
-    @staticmethod
     def _require_pending(
-        record: RehearsalRecord, reservation_id: str
+        self, record: RehearsalRecord, reservation_id: str
     ) -> ReservationRecord:
-        reservation = record.reservations.get(reservation_id)
+        reservation = self._reservation(record.rehearsal_id, reservation_id)
         if reservation is None:
             raise ReservationInvalid(
-                f"reservation {reservation_id!r} is unknown or no longer valid"
+                f"reservation {reservation_id!r} is unknown to rehearsal "
+                f"{record.rehearsal_id!r}",
+                reason=ReservationInvalid.REASON_UNKNOWN,
             )
-        if record.pending != reservation_id or reservation.status != "pending":
+        if reservation.status == "confirmed":
             raise ReservationInvalid(
-                f"reservation {reservation_id!r} is not pending "
-                f"(status: {reservation.status})"
+                f"reservation {reservation_id!r} was already confirmed",
+                reason=ReservationInvalid.REASON_CONFIRMED,
+            )
+        if reservation.status == "cancelled":
+            raise ReservationInvalid(
+                f"reservation {reservation_id!r} was already cancelled",
+                reason=ReservationInvalid.REASON_CANCELLED,
+            )
+        if record.pending != reservation_id:
+            # Defensive: a pending row that is not the rehearsal's current
+            # pending reservation.  Unreachable through this engine, which
+            # commits the document and the reservation in one transaction.
+            raise ReservationInvalid(
+                f"reservation {reservation_id!r} is no longer the active "
+                "reservation of this rehearsal",
+                reason=ReservationInvalid.REASON_UNKNOWN,
             )
         return reservation
 
     # ------------------------------------------------------------------ view
     def view(
         self, rehearsal_id: str
-    ) -> tuple[RehearsalRecord, dict[str, int], dict[str, int]]:
+    ) -> tuple[RehearsalRecord, dict[str, int], dict[str, int], ReservationRecord | None]:
         with self._lock:
             record = self._read(rehearsal_id)
             used = self._usage(record)
-            pending = self._pending_reservation(record)
             reserved = {link.link_id: 0 for link in record.links}
+            pending = None
+            if record.pending is not None:
+                pending = self._reservation(rehearsal_id, record.pending)
             if pending is not None:
                 for link_id, bandwidth in pending.charge.items():
                     reserved[link_id] += bandwidth
-            return record, used, reserved
+            return record, used, reserved, pending

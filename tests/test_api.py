@@ -309,6 +309,34 @@ def test_stale_reservation_ids_do_not_change_state(client, swap_scenario):
     assert client.get(f"/rehearsals/{rid}").json() == snapshot
 
 
+def test_invalid_reservation_ids_are_distinguished(client, swap_scenario):
+    """409 bodies tell unknown / already_confirmed / already_cancelled apart."""
+    rid = create(client, swap_scenario).json()["rehearsal_id"]
+    first = reserve(client, rid).json()
+
+    unknown = confirm(client, rid, "res_does_not_exist")
+    assert unknown.status_code == 409
+    assert unknown.json()["error"] == "reservation_invalid"
+    assert unknown.json()["reason"] == "unknown"
+
+    assert cancel(client, rid, first["reservation_id"]).status_code == 200
+    cancelled = confirm(client, rid, first["reservation_id"])
+    assert cancelled.status_code == 409
+    assert cancelled.json()["reason"] == "already_cancelled"
+
+    second = reserve(client, rid).json()
+    assert confirm(client, rid, second["reservation_id"]).status_code == 200
+    confirmed = cancel(client, rid, second["reservation_id"])
+    assert confirmed.status_code == 409
+    assert confirmed.json()["reason"] == "already_confirmed"
+
+    # An id belonging to a different rehearsal counts as unknown here.
+    other = create(client, swap_scenario).json()["rehearsal_id"]
+    cross = confirm(client, other, second["reservation_id"])
+    assert cross.status_code == 409
+    assert cross.json()["reason"] == "unknown"
+
+
 def test_cancelled_reservation_cannot_be_confirmed(client, swap_scenario):
     rid = create(client, swap_scenario).json()["rehearsal_id"]
     first = reserve(client, rid).json()

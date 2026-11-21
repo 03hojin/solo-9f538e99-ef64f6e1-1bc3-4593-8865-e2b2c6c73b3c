@@ -45,7 +45,20 @@ class StepConflict(RehearsalError):
 
 
 class ReservationInvalid(RehearsalError):
-    """Reservation id is unknown, expired, cancelled or already confirmed."""
+    """Reservation id is unknown, expired, cancelled or already confirmed.
+
+    ``reason`` tells the three cases apart in the 409 body:
+    ``unknown`` (no such id on this rehearsal), ``already_confirmed`` and
+    ``already_cancelled`` (the id exists but was resolved earlier).
+    """
 
     code = "reservation_invalid"
     status_code = 409
+
+    REASON_UNKNOWN = "unknown"
+    REASON_CONFIRMED = "already_confirmed"
+    REASON_CANCELLED = "already_cancelled"
+
+    def __init__(self, detail: str, *, reason: str) -> None:
+        super().__init__(detail)
+        self.reason = reason

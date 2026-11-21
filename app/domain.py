@@ -1,7 +1,9 @@
-"""Immutable records for a rehearsal.
+"""Records for a rehearsal.
 
-A rehearsal is stored as a single JSON document, so each state transition is one
-atomic row update.  These dataclasses are the in-memory shape of that document.
+A rehearsal is stored as one bounded JSON document (scenario + progress +
+pending reservation id) while every reservation is a row of its own, so the
+document never grows with history.  These dataclasses are the in-memory shape
+of both.
 """
 
 from __future__ import annotations
@@ -73,6 +75,29 @@ class ReservationRecord:
     created_at: str = ""
     resolved_at: str | None = None
 
+    def to_document(self) -> dict[str, Any]:
+        return {
+            "reservation_id": self.reservation_id,
+            "tunnel_id": self.tunnel_id,
+            "sequence": self.sequence,
+            "status": self.status,
+            "charge": dict(self.charge),
+            "created_at": self.created_at,
+            "resolved_at": self.resolved_at,
+        }
+
+    @classmethod
+    def from_document(cls, doc: dict[str, Any]) -> "ReservationRecord":
+        return cls(
+            reservation_id=doc["reservation_id"],
+            tunnel_id=doc["tunnel_id"],
+            sequence=doc["sequence"],
+            status=doc["status"],
+            charge=dict(doc["charge"]),
+            created_at=doc["created_at"],
+            resolved_at=doc["resolved_at"],
+        )
+
 
 @dataclass
 class RehearsalRecord:
@@ -81,7 +106,8 @@ class RehearsalRecord:
     links: tuple[LinkRecord, ...]
     tunnels: tuple[TunnelRecord, ...]
     order: tuple[str, ...]
-    reservations: dict[str, ReservationRecord] = field(default_factory=dict)
+    # Id of the one pending reservation, if any.  The reservation itself lives
+    # in its own store row; the history is never part of this document.
     pending: str | None = None
 
     # ------------------------------------------------------------- derived state
@@ -125,6 +151,8 @@ class RehearsalRecord:
 
     # ----------------------------------------------------------- serialisation
     def to_document(self) -> dict[str, Any]:
+        """The persisted rehearsal document -- deliberately free of reservation
+        history so its size only depends on the scenario, not the drill's age."""
         return {
             "rehearsal_id": self.rehearsal_id,
             "created_at": self.created_at,
@@ -148,18 +176,6 @@ class RehearsalRecord:
                 for t in self.tunnels
             ],
             "order": list(self.order),
-            "reservations": {
-                rid: {
-                    "reservation_id": r.reservation_id,
-                    "tunnel_id": r.tunnel_id,
-                    "sequence": r.sequence,
-                    "status": r.status,
-                    "charge": r.charge,
-                    "created_at": r.created_at,
-                    "resolved_at": r.resolved_at,
-                }
-                for rid, r in self.reservations.items()
-            },
             "pending": self.pending,
         }
 
@@ -180,17 +196,5 @@ class RehearsalRecord:
                 for t in doc["tunnels"]
             ),
             order=tuple(doc["order"]),
-            reservations={
-                rid: ReservationRecord(
-                    reservation_id=r["reservation_id"],
-                    tunnel_id=r["tunnel_id"],
-                    sequence=r["sequence"],
-                    status=r["status"],
-                    charge=dict(r["charge"]),
-                    created_at=r["created_at"],
-                    resolved_at=r["resolved_at"],
-                )
-                for rid, r in doc["reservations"].items()
-            },
-            pending=doc["pending"],
+            pending=doc.get("pending"),
         )
